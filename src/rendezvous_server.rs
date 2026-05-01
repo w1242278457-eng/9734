@@ -689,13 +689,29 @@ impl RendezvousServer {
         ws: bool,
     ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
         let mut ph = ph;
+        
+        log::info!(
+            "[STAGE:CONN_INIT] New connection request: from={}, target_id={}, connection_type={}, key_provided={}",
+            addr,
+            ph.id,
+            if ws { "WebSocket" } else { "TCP" },
+            !ph.licence_key.is_empty()
+        );
+        
         if !key.is_empty() && ph.licence_key != key {
-            log::warn!(
-                "[CONN] Punch/Relay request from {} for peer {} failed: KEY_MISMATCH (client_key_len={}, server_key_len={})",
+            log::error!(
+                "[STAGE:AUTH] Key validation FAILED: from={}, target_id={}, error=KEY_MISMATCH",
                 addr,
-                ph.id,
+                ph.id
+            );
+            log::error!(
+                "[DETAILS] client_key_len={}, server_key_len={}, key_match={}",
                 ph.licence_key.len(),
-                key.len()
+                key.len(),
+                ph.licence_key == key
+            );
+            log::error!(
+                "[HINT] Client and server keys do not match. Verify: 1) Client uses server's public key (id_ed25519.pub), 2) No extra spaces/newlines in key, 3) Key is complete (usually ~43 chars)"
             );
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
@@ -704,24 +720,49 @@ impl RendezvousServer {
             });
             return Ok((msg_out, None));
         }
+        
+        if !key.is_empty() {
+            log::info!("[STAGE:AUTH] Key validation PASSED: from={}, target_id={}", addr, ph.id);
+        }
+        
         let id = ph.id;
         // punch hole request from A, relay to B,
         // check if in same intranet first,
         // fetch local addrs if in same intranet.
         // because punch hole won't work if in the same intranet,
         // all routers will drop such self-connections.
+        
+        log::info!("[STAGE:PEER_LOOKUP] Looking up target peer: target_id={}", id);
+        
         if let Some(peer) = self.pm.get(&id).await {
             let (elapsed, peer_addr) = {
                 let r = peer.read().await;
                 (r.last_reg_time.elapsed().as_millis() as i32, r.socket_addr)
             };
+            
+            log::info!(
+                "[STAGE:PEER_LOOKUP] Peer found: target_id={}, peer_addr={}, last_seen={}ms ago, timeout_threshold={}ms",
+                id,
+                peer_addr,
+                elapsed,
+                REG_TIMEOUT
+            );
+            
             if elapsed >= REG_TIMEOUT {
-                log::warn!(
-                    "[CONN] Punch/Relay request from {} for peer {} failed: PEER_OFFLINE (last_seen={}ms ago, timeout={}ms)",
+                log::error!(
+                    "[STAGE:PEER_CHECK] Connection FAILED: from={}, target_id={}, error=PEER_OFFLINE",
                     addr,
-                    id,
+                    id
+                );
+                log::error!(
+                    "[DETAILS] last_registration={}ms ago, timeout={}ms, peer_addr={}",
                     elapsed,
-                    REG_TIMEOUT
+                    REG_TIMEOUT,
+                    peer_addr
+                );
+                log::error!(
+                    "[HINT] Target peer {} is offline or not registered recently. Check: 1) Target client is running, 2) Target client connected to same hbbs, 3) Network connectivity between target and server",
+                    id
                 );
                 let mut msg_out = RendezvousMessage::new();
                 msg_out.set_punch_hole_response(PunchHoleResponse {
@@ -730,6 +771,12 @@ impl RendezvousServer {
                 });
                 return Ok((msg_out, None));
             }
+            
+            log::info!(
+                "[STAGE:PEER_CHECK] Peer status: ONLINE (target_id={}, peer_addr={})",
+                id,
+                peer_addr
+            );
             
             // record punch hole request (from addr -> peer id/peer_addr)
             {
@@ -795,10 +842,17 @@ impl RendezvousServer {
             }
             Ok((msg_out, Some(peer_addr)))
         } else {
-            log::warn!(
-                "[CONN] Punch/Relay request from {} failed: ID_NOT_EXIST (target_id={})",
+            log::error!(
+                "[STAGE:PEER_LOOKUP] Connection FAILED: from={}, target_id={}, error=ID_NOT_EXIST",
                 addr,
                 id
+            );
+            log::error!(
+                "[DETAILS] Target ID {} has never registered with this hbbs server",
+                id
+            );
+            log::error!(
+                "[HINT] Target peer not found. Check: 1) Target ID is correct, 2) Target client is running and connected to same hbbs, 3) Target client has successfully registered with server"
             );
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
@@ -1293,8 +1347,11 @@ impl RendezvousServer {
 }
 
 async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
+    log::info!("[STAGE:RELAY_CHECK] Starting relay server health check, configured_servers={:?}", rs0);
     let mut futs = Vec::new();
     let rs = Arc::new(Mutex::new(Vec::new()));
+    let failed_servers = Arc::new(Mutex::new(Vec::new()));
+    
     for x in rs0.iter() {
         let mut host = x.to_owned();
         if !host.contains(':') {
@@ -1302,20 +1359,54 @@ async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
         }
         let rs = rs.clone();
         let x = x.clone();
+        let host_clone = host.clone();
+        let failed_servers = failed_servers.clone();
+        
         futs.push(tokio::spawn(async move {
-            if FramedStream::new(&host, None, CHECK_RELAY_TIMEOUT)
-                .await
-                .is_ok()
-            {
-                rs.lock().await.push(x);
+            let start = Instant::now();
+            match FramedStream::new(&host_clone, None, CHECK_RELAY_TIMEOUT).await {
+                Ok(_) => {
+                    let elapsed = start.elapsed().as_millis();
+                    log::info!("[STAGE:RELAY_CHECK] Relay server {}: OK (latency={}ms)", x, elapsed);
+                    rs.lock().await.push(x);
+                }
+                Err(e) => {
+                    let elapsed = start.elapsed().as_millis();
+                    log::warn!(
+                        "[STAGE:RELAY_CHECK] Relay server {}: FAILED (error={}, latency={}ms, timeout={}ms)",
+                        x, e, elapsed, CHECK_RELAY_TIMEOUT
+                    );
+                    log::warn!(
+                        "[HINT] Relay server {} unreachable. Check: 1) hbbr process running, 2) firewall allows port {}, 3) network routing",
+                        x, config::RELAY_PORT
+                    );
+                    failed_servers.lock().await.push((x, e.to_string()));
+                }
             }
         }));
     }
+    
     join_all(futs).await;
-    log::debug!("check_relay_servers");
-    let rs = std::mem::take(&mut *rs.lock().await);
-    if !rs.is_empty() {
-        tx.send(Data::RelayServers(rs)).ok();
+    
+    let healthy = std::mem::take(&mut *rs.lock().await);
+    let failed = std::mem::take(&mut *failed_servers.lock().await);
+    
+    log::info!(
+        "[STAGE:RELAY_CHECK] Health check complete: healthy={}, failed={}, total={}",
+        healthy.len(),
+        failed.len(),
+        rs0.len()
+    );
+    
+    if !healthy.is_empty() {
+        log::info!("[STAGE:RELAY_CHECK] Active relay servers: {:?}", healthy);
+        tx.send(Data::RelayServers(healthy)).ok();
+    } else if !rs0.is_empty() {
+        log::error!(
+            "[STAGE:RELAY_CHECK] CRITICAL: All {} relay servers are unreachable! Clients will fail to connect when direct P2P fails.",
+            rs0.len()
+        );
+        log::error!("[HINT] Check hbbr process status, firewall rules, and relay server addresses configured with -r flag");
     }
 }
 
