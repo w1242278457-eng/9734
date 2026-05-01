@@ -424,36 +424,107 @@ async fn make_pair(
 
 async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limiter: Limiter) {
     let mut stream = stream;
+    
+    log::info!(
+        "[STAGE:RELAY_INIT] New relay connection attempt: from={}, key_required={}",
+        addr,
+        !key.is_empty()
+    );
+    
     if let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv()).await {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
             if let Some(rendezvous_message::Union::RequestRelay(rf)) = msg_in.union {
+                log::info!(
+                    "[STAGE:RELAY_AUTH] Relay request received: from={}, uuid={}, key_provided={}",
+                    addr,
+                    rf.uuid,
+                    !rf.licence_key.is_empty()
+                );
+                
                 if !key.is_empty() && rf.licence_key != key {
-                    log::warn!("Relay authentication failed from {} - invalid key", addr);
+                    log::error!(
+                        "[STAGE:RELAY_AUTH] Relay connection REJECTED: from={}, uuid={}, error=KEY_MISMATCH",
+                        addr,
+                        rf.uuid
+                    );
+                    log::error!(
+                        "[DETAILS] client_key_len={}, server_key_len={}, key_match={}",
+                        rf.licence_key.len(),
+                        key.len(),
+                        rf.licence_key == key
+                    );
+                    log::error!(
+                        "[HINT] Relay key mismatch. Verify: 1) Both hbbs and hbbr use the same key files, 2) Client uses correct public key, 3) hbbs -r flag points to correct hbbr address"
+                    );
                     return;
                 }
+                
+                if !key.is_empty() {
+                    log::info!("[STAGE:RELAY_AUTH] Key validation PASSED: from={}, uuid={}", addr, rf.uuid);
+                }
+                
                 if !rf.uuid.is_empty() {
                     let mut peer = PEERS.lock().await.remove(&rf.uuid);
                     if let Some(peer) = peer.as_mut() {
-                        log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
+                        log::info!(
+                            "[STAGE:RELAY_PAIR] PAIRING SUCCESS: uuid={}, from={}, waiting_peer_found=true",
+                            rf.uuid,
+                            addr
+                        );
                         let id = format!("{}:{}", addr.ip(), addr.port());
                         USAGE.write().await.insert(id.clone(), Default::default());
                         if !stream.is_ws() && !peer.is_ws() {
                             peer.set_raw();
                             stream.set_raw();
-                            log::info!("Both are raw");
+                            log::info!("[STAGE:RELAY_DATA] {}: Both connections using raw TCP mode for optimal performance", id);
                         }
+                        
+                        log::info!(
+                            "[STAGE:RELAY_DATA] Starting relay data transfer: uuid={}, connection_id={}",
+                            rf.uuid,
+                            id
+                        );
+                        
                         if let Err(err) = relay(addr, &mut stream, peer, limiter, id.clone()).await
                         {
-                            log::info!("Relay of {} closed: {}", addr, err);
+                            log::error!(
+                                "[STAGE:RELAY_DATA] Relay connection {} closed with error: {}",
+                                id,
+                                err
+                            );
+                            log::error!(
+                                "[HINT] Relay connection error. Check: 1) Network stability, 2) No firewall dropping packets, 3) Both clients still connected"
+                            );
                         } else {
-                            log::info!("Relay of {} closed", addr);
+                            log::info!(
+                                "[STAGE:RELAY_CLOSE] Relay connection {} closed normally",
+                                id
+                            );
                         }
                         USAGE.write().await.remove(&id);
                     } else {
-                        log::info!("New relay request {} from {}", rf.uuid, addr);
+                        log::info!(
+                            "[STAGE:RELAY_WAIT] First peer connected, waiting for pair: uuid={}, from={}, timeout=30s",
+                            rf.uuid,
+                            addr
+                        );
                         PEERS.lock().await.insert(rf.uuid.clone(), Box::new(stream));
                         sleep(30.).await;
-                        PEERS.lock().await.remove(&rf.uuid);
+                        let removed = PEERS.lock().await.remove(&rf.uuid);
+                        if removed.is_some() {
+                            log::error!(
+                                "[STAGE:RELAY_WAIT] Relay TIMEOUT: uuid={}, from={}, error=PEER_DID_NOT_CONNECT",
+                                rf.uuid,
+                                addr
+                            );
+                            log::error!(
+                                "[DETAILS] First peer connected at {}, waited 30s but second peer never arrived",
+                                addr
+                            );
+                            log::error!(
+                                "[HINT] Peer did not connect within 30s. Check: 1) hbbs -r flag uses external IP (not localhost/hbbr), 2) Both clients can reach hbbr on port 21117, 3) No firewall blocking hbbr port"
+                            );
+                        }
                     }
                 }
             }
