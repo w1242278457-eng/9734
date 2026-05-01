@@ -359,22 +359,24 @@ impl RendezvousServer {
                             if peer.uuid == rk.uuid {
                                 if peer.info.ip != ip && peer.pk != rk.pk {
                                     log::warn!(
-                                        "Peer {} ip/pk mismatch: {}/{:?} vs {}/{:?}",
+                                        "[AUTH] Peer {} ip/pk mismatch from {}: new_ip={}, new_pk_len={} vs existing_ip={}, existing_pk_len={}",
                                         id,
+                                        addr,
                                         ip,
-                                        rk.pk,
+                                        rk.pk.len(),
                                         peer.info.ip,
-                                        peer.pk,
+                                        peer.pk.len(),
                                     );
                                     drop(peer);
                                     return send_rk_res(socket, addr, UUID_MISMATCH).await;
                                 }
                             } else {
                                 log::warn!(
-                                    "Peer {} uuid mismatch: {:?} vs {:?}",
+                                    "[AUTH] Peer {} uuid mismatch from {}: new_uuid_len={} vs existing_uuid_len={}",
                                     id,
-                                    rk.uuid,
-                                    peer.uuid
+                                    addr,
+                                    rk.uuid.len(),
+                                    peer.uuid.len()
                                 );
                                 drop(peer);
                                 return send_rk_res(socket, addr, UUID_MISMATCH).await;
@@ -688,7 +690,13 @@ impl RendezvousServer {
     ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
         let mut ph = ph;
         if !key.is_empty() && ph.licence_key != key {
-            log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
+            log::warn!(
+                "[CONN] Punch/Relay request from {} for peer {} failed: KEY_MISMATCH (client_key_len={}, server_key_len={})",
+                addr,
+                ph.id,
+                ph.licence_key.len(),
+                key.len()
+            );
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
                 failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
@@ -708,6 +716,13 @@ impl RendezvousServer {
                 (r.last_reg_time.elapsed().as_millis() as i32, r.socket_addr)
             };
             if elapsed >= REG_TIMEOUT {
+                log::warn!(
+                    "[CONN] Punch/Relay request from {} for peer {} failed: PEER_OFFLINE (last_seen={}ms ago, timeout={}ms)",
+                    addr,
+                    id,
+                    elapsed,
+                    REG_TIMEOUT
+                );
                 let mut msg_out = RendezvousMessage::new();
                 msg_out.set_punch_hole_response(PunchHoleResponse {
                     failure: punch_hole_response::Failure::OFFLINE.into(),
@@ -780,6 +795,11 @@ impl RendezvousServer {
             }
             Ok((msg_out, Some(peer_addr)))
         } else {
+            log::warn!(
+                "[CONN] Punch/Relay request from {} failed: ID_NOT_EXIST (target_id={})",
+                addr,
+                id
+            );
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
                 failure: punch_hole_response::Failure::ID_NOT_EXIST.into(),
