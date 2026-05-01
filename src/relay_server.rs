@@ -428,32 +428,53 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
             if let Some(rendezvous_message::Union::RequestRelay(rf)) = msg_in.union {
                 if !key.is_empty() && rf.licence_key != key {
-                    log::warn!("Relay authentication failed from {} - invalid key", addr);
+                    log::warn!(
+                        "[RELAY] Connection from {} rejected: KEY_MISMATCH (uuid={}, client_key_len={}, server_key_len={})",
+                        addr,
+                        rf.uuid,
+                        rf.licence_key.len(),
+                        key.len()
+                    );
                     return;
                 }
                 if !rf.uuid.is_empty() {
                     let mut peer = PEERS.lock().await.remove(&rf.uuid);
                     if let Some(peer) = peer.as_mut() {
-                        log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
+                        log::info!(
+                            "[RELAY] Connection {} from {} PAIRING_SUCCESS (waiting peer found)",
+                            rf.uuid,
+                            addr
+                        );
                         let id = format!("{}:{}", addr.ip(), addr.port());
                         USAGE.write().await.insert(id.clone(), Default::default());
                         if !stream.is_ws() && !peer.is_ws() {
                             peer.set_raw();
                             stream.set_raw();
-                            log::info!("Both are raw");
+                            log::info!("[RELAY] {}: Both connections using raw TCP mode", id);
                         }
                         if let Err(err) = relay(addr, &mut stream, peer, limiter, id.clone()).await
                         {
-                            log::info!("Relay of {} closed: {}", addr, err);
+                            log::warn!("[RELAY] Connection {} closed with error: {}", id, err);
                         } else {
-                            log::info!("Relay of {} closed", addr);
+                            log::info!("[RELAY] Connection {} closed normally", id);
                         }
                         USAGE.write().await.remove(&id);
                     } else {
-                        log::info!("New relay request {} from {}", rf.uuid, addr);
+                        log::info!(
+                            "[RELAY] New relay request {} from {} - WAITING_FOR_PEER (timeout=30s)",
+                            rf.uuid,
+                            addr
+                        );
                         PEERS.lock().await.insert(rf.uuid.clone(), Box::new(stream));
                         sleep(30.).await;
-                        PEERS.lock().await.remove(&rf.uuid);
+                        let removed = PEERS.lock().await.remove(&rf.uuid);
+                        if removed.is_some() {
+                            log::warn!(
+                                "[RELAY] Request {} from {} TIMEOUT: peer did not connect within 30s",
+                                rf.uuid,
+                                addr
+                            );
+                        }
                     }
                 }
             }
